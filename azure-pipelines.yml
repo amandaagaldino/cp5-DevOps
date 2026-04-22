@@ -1,0 +1,229 @@
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  MAVEN_CACHE_FOLDER: $(Pipeline.Workspace)/.m2/repository
+  MAVEN_OPTS: '-Dmaven.repo.local=$(MAVEN_CACHE_FOLDER)'
+  imageName: 'task-manager-api'
+  dockerRegistryServiceConnection: 'AzureContainerRegistry'
+  containerRegistry: 'yourregistry.azurecr.io'
+  imageTag: '$(Build.BuildId)'
+
+stages:
+  # Stage 1: Test
+  - stage: Test
+    displayName: 'Build and Test'
+    jobs:
+      - job: BuildAndTest
+        displayName: 'Build and Run Tests'
+        steps:
+          - task: Cache@2
+            displayName: 'Cache Maven packages'
+            inputs:
+              key: 'maven | "$(Agent.OS)" | **/pom.xml'
+              restoreKeys: |
+                maven | "$(Agent.OS)"
+                maven
+              path: $(MAVEN_CACHE_FOLDER)
+
+          - task: Maven@3
+            displayName: 'Maven Build'
+            inputs:
+              mavenPomFile: 'pom.xml'
+              goals: 'clean compile'
+              options: '$(MAVEN_OPTS)'
+              javaHomeOption: 'JDKVersion'
+              jdkVersionOption: '1.17'
+              mavenVersionOption: 'Default'
+              publishJUnitResults: false
+
+          - task: Maven@3
+            displayName: 'Run Unit Tests'
+            inputs:
+              mavenPomFile: 'pom.xml'
+              goals: 'test'
+              options: '$(MAVEN_OPTS)'
+              javaHomeOption: 'JDKVersion'
+              jdkVersionOption: '1.17'
+              mavenVersionOption: 'Default'
+              publishJUnitResults: true
+              testResultsFiles: '**/surefire-reports/TEST-*.xml'
+              codeCoverageToolOption: 'JaCoCo'
+
+          - task: PublishTestResults@2
+            displayName: 'Publish Test Results'
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: '**/surefire-reports/TEST-*.xml'
+              failTaskOnFailedTests: true
+              testRunTitle: 'Unit Tests'
+
+          - task: Maven@3
+            displayName: 'Maven Package'
+            inputs:
+              mavenPomFile: 'pom.xml'
+              goals: 'package -DskipTests'
+              options: '$(MAVEN_OPTS)'
+              javaHomeOption: 'JDKVersion'
+              jdkVersionOption: '1.17'
+              mavenVersionOption: 'Default'
+
+          - task: CopyFiles@2
+            displayName: 'Copy JAR to Staging'
+            inputs:
+              SourceFolder: '$(System.DefaultWorkingDirectory)/target'
+              Contents: '*.jar'
+              TargetFolder: '$(Build.ArtifactStagingDirectory)'
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Artifact'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+              ArtifactName: 'drop'
+              publishLocation: 'Container'
+
+  # Stage 2: Build and Push Docker Image
+  - stage: BuildImage
+    displayName: 'Build and Push Docker Image'
+    dependsOn: Test
+    condition: succeeded()
+    jobs:
+      - job: BuildDockerImage
+        displayName: 'Build and Push Docker Image'
+        steps:
+          - task: Docker@2
+            displayName: 'Build Docker Image'
+            inputs:
+              command: 'build'
+              repository: '$(imageName)'
+              dockerfile: '$(Build.SourcesDirectory)/Dockerfile'
+              tags: |
+                $(imageTag)
+                latest
+
+          - task: Docker@2
+            displayName: 'Push Image to ACR'
+            inputs:
+              command: 'push'
+              containerRegistry: '$(dockerRegistryServiceConnection)'
+              repository: '$(imageName)'
+              tags: |
+                $(imageTag)
+                latest
+
+  # Stage 3: Deploy to Staging
+  - stage: DeployStaging
+    displayName: 'Deploy to Staging'
+    dependsOn: BuildImage
+    condition: succeeded()
+    jobs:
+      - deployment: DeployToStaging
+        displayName: 'Deploy to Staging Environment'
+        environment: 'staging'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebAppContainer@1
+                  displayName: 'Deploy to Azure Web App for Containers - Staging'
+                  inputs:
+                    azureSubscription: 'AzureServiceConnection'
+                    appName: 'task-manager-api-staging'
+                    containers: '$(containerRegistry)/$(imageName):$(imageTag)'
+                    containerCommand: ''
+                    appSettings: |
+                      -DB_HOST "$(STAGING_DB_HOST)"
+                      -DB_PORT "$(STAGING_DB_PORT)"
+                      -DB_NAME "$(STAGING_DB_NAME)"
+                      -DB_USER "$(STAGING_DB_USER)"
+                      -DB_PASSWORD "$(STAGING_DB_PASSWORD)"
+                      -SPRING_PROFILES_ACTIVE "staging"
+
+                - task: AzureCLI@2
+                  displayName: 'Verify Staging Deployment'
+                  inputs:
+                    azureSubscription: 'AzureServiceConnection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      echo "Waiting for application to start..."
+                      sleep 30
+                      
+                      HEALTH_URL="https://task-manager-api-staging.azurewebsites.net/actuator/health"
+                      RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" $HEALTH_URL)
+                      
+                      if [ $RESPONSE -eq 200 ]; then
+                        echo "Staging deployment successful! Health check passed."
+                      else
+                        echo "Staging deployment failed! Health check returned: $RESPONSE"
+                        exit 1
+                      fi
+
+  # Stage 4: Deploy to Production
+  - stage: DeployProduction
+    displayName: 'Deploy to Production'
+    dependsOn: DeployStaging
+    condition: succeeded()
+    jobs:
+      - deployment: DeployToProduction
+        displayName: 'Deploy to Production Environment'
+        environment: 'production'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebAppContainer@1
+                  displayName: 'Deploy to Azure Web App for Containers - Production'
+                  inputs:
+                    azureSubscription: 'AzureServiceConnection'
+                    appName: 'task-manager-api-production'
+                    containers: '$(containerRegistry)/$(imageName):$(imageTag)'
+                    containerCommand: ''
+                    appSettings: |
+                      -DB_HOST "$(PROD_DB_HOST)"
+                      -DB_PORT "$(PROD_DB_PORT)"
+                      -DB_NAME "$(PROD_DB_NAME)"
+                      -DB_USER "$(PROD_DB_USER)"
+                      -DB_PASSWORD "$(PROD_DB_PASSWORD)"
+                      -SPRING_PROFILES_ACTIVE "production"
+
+                - task: AzureCLI@2
+                  displayName: 'Verify Production Deployment'
+                  inputs:
+                    azureSubscription: 'AzureServiceConnection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      echo "Waiting for application to start..."
+                      sleep 30
+                      
+                      HEALTH_URL="https://task-manager-api-production.azurewebsites.net/actuator/health"
+                      RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" $HEALTH_URL)
+                      
+                      if [ $RESPONSE -eq 200 ]; then
+                        echo "Production deployment successful! Health check passed."
+                      else
+                        echo "Production deployment failed! Health check returned: $RESPONSE"
+                        exit 1
+                      fi
+
+                - task: Bash@3
+                  displayName: 'Send Deployment Notification'
+                  inputs:
+                    targetType: 'inline'
+                    script: |
+                      echo "=========================================="
+                      echo "PRODUCTION DEPLOYMENT COMPLETED"
+                      echo "=========================================="
+                      echo "Build ID: $(Build.BuildId)"
+                      echo "Image Tag: $(imageTag)"
+                      echo "Deployed at: $(date)"
+                      echo "=========================================="
+
